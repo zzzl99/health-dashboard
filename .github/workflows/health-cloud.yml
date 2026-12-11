@@ -1,0 +1,99 @@
+name: Sync Fitbit and publish dashboard
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Refresh scope
+        type: choice
+        options: [full, recent]
+        default: full
+permissions:
+  contents: read
+concurrency:
+  group: health-pages
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate aggregation and completion rules
+        run: |
+          python -m unittest discover -s tests
+          node --test tests/*.test.mjs
+      - name: Refresh Fitbit snapshots
+        env:
+          GOOGLE_HEALTH_CLIENT_ID: ${{ secrets.GOOGLE_HEALTH_CLIENT_ID }}
+          GOOGLE_HEALTH_CLIENT_SECRET: ${{ secrets.GOOGLE_HEALTH_CLIENT_SECRET }}
+          GOOGLE_HEALTH_REFRESH_TOKEN: ${{ secrets.GOOGLE_HEALTH_REFRESH_TOKEN }}
+          FULL: ${{ inputs.mode == 'full' || github.event.schedule == '2 * * * *' }}
+        run: |
+          if [[ "$FULL" == true ]]; then
+            timeout 720 python scripts/cloud_sync.py
+          else
+            timeout 180 python scripts/cloud_recent.py
+          fi
+      - name: Verify only public aggregate files changed
+        id: changes
+        run: |
+          changed=$(python scripts/check_cloud_output.py)
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          [[ -z "$(git diff --name-only -- docs | grep -vxE 'docs/(data|heart-rate)\.json' || true)" ]]
+      - name: Save public snapshot for the next run
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY' | gh api graphql --input - --silent
+          import base64, json, os, pathlib, subprocess
+          oid = subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip()
+          changed = subprocess.check_output(['git','diff','--name-only','--','docs/data.json','docs/heart-rate.json'], text=True)
+          additions = [{'path': p, 'contents': base64.b64encode(pathlib.Path(p).read_bytes()).decode()} for p in changed.splitlines()]
+          assert additions
+          print(json.dumps({'query': 'mutation($input: CreateCommitOnBranchInput!) {createCommitOnBranch(input:$input){commit{oid}}}',
+            'variables': {'input': {'branch': {'repositoryNameWithOwner': os.environ['GITHUB_REPOSITORY'], 'branchName':'main'},
+            'expectedHeadOid':oid, 'message':{'headline':'Refresh public Fitbit dashboard aggregates'},
+            'fileChanges':{'additions':additions}}}}))
+          PY
+      - name: Check whether Pages needs deployment
+        id: pages
+        env:
+          CHANGED: ${{ steps.changes.outputs.changed }}
+        run: |
+          needed="$CHANGED"
+          if [[ "$needed" != true ]]; then
+            for name in data.json heart-rate.json; do
+              curl -fsS --max-time 20 "https://zzzl99.github.io/health-dashboard/$name?run=$GITHUB_RUN_ID" -o "$RUNNER_TEMP/current.json" &&
+                cmp -s "$RUNNER_TEMP/current.json" "docs/$name" || needed=true
+            done
+          fi
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+      - name: Upload website only
+        if: steps.pages.outputs.needed == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+      - name: Deploy GitHub Pages
+        if: steps.pages.outputs.needed == 'true'
+        id: deployment
+        uses: actions/deploy-pages@v4
+      - name: Remove temporary credentials and raw data
+        if: always()
+        run: rm -rf .private
